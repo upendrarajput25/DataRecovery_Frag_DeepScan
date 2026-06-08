@@ -338,8 +338,8 @@ Status CarverStage1::try_recover(IFilePlugin*       plugin,
                 if (!has_strong_anchor) continue;
                 auto cr = p->make_carver();
                 if (!cr) continue;
-                const auto dr = cr->detect(v, cur * bs);
-                if (dr.hit && dr.confidence >= 0.85) {
+                const auto ndr = cr->detect(v, cur * bs);
+                if (ndr.hit && ndr.confidence >= 0.85) {
                     other_plugin_starts_here = true;
                     break;
                 }

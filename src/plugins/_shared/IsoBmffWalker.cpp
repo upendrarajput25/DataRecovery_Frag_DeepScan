@@ -70,12 +70,66 @@ bool IsoBmffWalker::is_known_top_level(std::string_view fourcc) noexcept {
     static constexpr const char* kKnown[] = {
         "ftyp", "moov", "mdat", "free", "skip", "wide", "udta", "meta",
         "mvex", "moof", "mfra", "sidx", "ssix", "styp", "pdin", "uuid",
+        // JPEG-2000 top-level boxes ('jP  ' is the 12-byte signature box).
+        "jP  ", "jp2h", "jp2c", "xml ", "colr",
     };
     if (fourcc.size() != 4) return false;
     for (const char* k : kKnown) {
         if (std::memcmp(fourcc.data(), k, 4) == 0) return true;
     }
     return false;
+}
+
+std::string_view IsoBmffWalker::major_brand(ByteView buf) noexcept {
+    if (!has_ftyp_at_offset_4(buf)) return {};
+    if (buf.size() < 12) return {};
+    return std::string_view(reinterpret_cast<const char*>(buf.data() + 8), 4);
+}
+
+bool IsoBmffWalker::has_brand(ByteView buf, std::string_view brand) noexcept {
+    if (brand.size() != 4) return false;
+    if (!has_ftyp_at_offset_4(buf)) return false;
+    // The ftyp box header is at +0 (size,'ftyp'); major brand at +8, minor at
+    // +12, compatible brands from +16 up to the declared ftyp box size.
+    const auto box = parse_at(buf, 0);
+    if (!box.ok || box.fourcc != "ftyp") return false;
+
+    // Major brand at +8.
+    if (buf.size() >= 12 &&
+        std::memcmp(buf.data() + 8, brand.data(), 4) == 0) {
+        return true;
+    }
+    // Compatible brands: clamp the scan to whatever is actually present.
+    std::size_t end = buf.size();
+    if (box.size >= 16 && box.size <= buf.size()) {
+        end = static_cast<std::size_t>(box.size);
+    }
+    for (std::size_t off = 16; off + 4 <= end; off += 4) {
+        if (std::memcmp(buf.data() + off, brand.data(), 4) == 0) return true;
+    }
+    return false;
+}
+
+IsoBmffWalker::AtomHeader
+IsoBmffWalker::find_top_level(ByteView buf, std::string_view fourcc) noexcept {
+    std::size_t cursor = 0;
+    while (cursor + 8 <= buf.size()) {
+        const auto a = parse_at(buf, cursor);
+        if (!a.ok) break;
+        if (a.fourcc == fourcc) return a;
+        if (a.size == 0) break;                       // to-EOF; nothing after it
+        if (a.size > buf.size() - cursor) break;      // spills past buffer
+        cursor += static_cast<std::size_t>(a.size);
+    }
+    return AtomHeader{};
+}
+
+bool IsoBmffWalker::is_jp2_signature(ByteView buf) noexcept {
+    static const unsigned char kSig[12] = {
+        0x00, 0x00, 0x00, 0x0C, 'j', 'P', ' ', ' ', 0x0D, 0x0A, 0x87, 0x0A
+    };
+    if (buf.size() < 12) return false;
+    return std::memcmp(buf.data(), kSig, 12) == 0;
 }
 
 } // namespace DataRecovery::plugins::shared

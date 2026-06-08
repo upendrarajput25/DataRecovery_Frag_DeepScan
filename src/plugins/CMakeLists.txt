@@ -31,6 +31,8 @@ set(DR_SHARED_SOURCES
     _shared/ZipWalker.cpp
     _shared/RiffWalker.cpp
     _shared/IsoBmffWalker.cpp
+    _shared/TiffWalker.cpp
+    _shared/OleWalker.cpp
 )
 
 # Phase 4: the remaining 23 plugins.
@@ -46,6 +48,7 @@ set(DR_PHASE4_PLUGIN_SOURCES
     gif/GifPlugin.cpp
     webp/WebpPlugin.cpp
     svg/SvgPlugin.cpp
+    tif/TifPlugin.cpp
     # Video & audio
     mov/MovPlugin.cpp
     avi/AviPlugin.cpp
@@ -65,11 +68,46 @@ set(DR_PHASE4_PLUGIN_SOURCES
     msi/MsiPlugin.cpp
 )
 
+# Extended catalog: families added to grow coverage from 25 to ~150 types.
+# Each block is one container family; many share a walker in _shared/.
+set(DR_EXTENDED_PLUGIN_SOURCES
+    # F1: ISO-BMFF (ftyp-based images, audio, video)
+    heic/HeicPlugin.cpp
+    heif/HeifPlugin.cpp
+    avif/AvifPlugin.cpp
+    m4a/M4aPlugin.cpp
+    m4b/M4bPlugin.cpp
+    m4v/M4vPlugin.cpp
+    f4v/F4vPlugin.cpp
+    threegp/ThreegpPlugin.cpp
+    threeg2/Threeg2Plugin.cpp
+    cr3/Cr3Plugin.cpp
+    jp2/Jp2Plugin.cpp
+    jpx/JpxPlugin.cpp
+
+    # F2: TIFF / Exif-IFD (plain TIFF + camera RAW long tail; share _shared/TiffWalker)
+    tif/TifPlugin.cpp
+    dng/DngPlugin.cpp
+    cr2/Cr2Plugin.cpp
+    nef/NefPlugin.cpp
+    nrw/NrwPlugin.cpp
+    arw/ArwPlugin.cpp
+    sr2/Sr2Plugin.cpp
+    orf/OrfPlugin.cpp
+    rw2/Rw2Plugin.cpp
+    pef/PefPlugin.cpp
+    srw/SrwPlugin.cpp
+    raf/RafPlugin.cpp
+    x3f/X3fPlugin.cpp
+    iiq/IiqPlugin.cpp
+)
+
 set(DR_BUILTIN_PLUGIN_SOURCES
     ${DR_SHARED_SOURCES}
     ${DR_PLUGIN_PDF_SOURCES}
     ${DR_PLUGIN_MP4_SOURCES}
     ${DR_PHASE4_PLUGIN_SOURCES}
+    ${DR_EXTENDED_PLUGIN_SOURCES}
 )
 
 set(DR_BUILTIN_PLUGIN_HEADERS
@@ -78,6 +116,8 @@ set(DR_BUILTIN_PLUGIN_HEADERS
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/_shared/ZipWalker.h"
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/_shared/RiffWalker.h"
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/_shared/IsoBmffWalker.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/_shared/TiffWalker.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/_shared/OleWalker.h"
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/docx/DocxPlugin.h"
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/xlsx/XlsxPlugin.h"
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/pptx/PptxPlugin.h"
@@ -101,6 +141,34 @@ set(DR_BUILTIN_PLUGIN_HEADERS
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/exe/ExePlugin.h"
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/iso/IsoPlugin.h"
     "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/msi/MsiPlugin.h"
+    # Extended catalog headers
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/heic/HeicPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/heif/HeifPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/avif/AvifPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/m4a/M4aPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/m4b/M4bPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/m4v/M4vPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/f4v/F4vPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/threegp/ThreegpPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/threeg2/Threeg2Plugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/cr3/Cr3Plugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/jp2/Jp2Plugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/jpx/JpxPlugin.h"
+    # F2: TIFF / Exif-IFD headers
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/tif/TifPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/dng/DngPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/cr2/Cr2Plugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/nef/NefPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/nrw/NrwPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/arw/ArwPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/sr2/Sr2Plugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/orf/OrfPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/rw2/Rw2Plugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/pef/PefPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/srw/SrwPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/raf/RafPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/x3f/X3fPlugin.h"
+    "${CMAKE_SOURCE_DIR}/include/DataRecovery/plugins/iiq/IiqPlugin.h"
 )
 
 # -----------------------------------------------------------------------------

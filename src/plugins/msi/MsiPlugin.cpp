@@ -7,6 +7,7 @@
 // =============================================================================
 #include "DataRecovery/plugins/msi/MsiPlugin.h"
 #include "DataRecovery/plugin/PluginManager.h"
+#include "DataRecovery/plugins/_shared/OleWalker.h"
 #include "DataRecovery/utils/Logger.h"
 
 #include <cstring>
@@ -14,6 +15,8 @@
 namespace DataRecovery::plugins::msi {
 
 namespace {
+
+using shared::OleWalker;
 
 std::vector<byte> str_to_bytes_n(const unsigned char* p, std::size_t n) {
     std::vector<byte> r; r.reserve(n);
@@ -26,6 +29,27 @@ const unsigned char kOlecf[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
 bool starts_with_olecf(ByteView buf) noexcept {
     if (buf.size() < 8) return false;
     return std::memcmp(buf.data(), kOlecf, 8) == 0;
+}
+
+// MSI databases store their tables in OLE streams whose names are encoded, but
+// the structural marker streams "\x05SummaryInformation" and the encoded table
+// streams all begin after the standard root. We detect MSI by the presence of
+// the well-known encoded prefix tokens that the MSI name-mangling produces
+// (every MSI has the SummaryInformation stream). We fold to ASCII so only the
+// printable tail is matched; the leading 0x05 becomes '?'.
+bool looks_like_msi(ByteView buf) noexcept {
+    const auto h = OleWalker::parse_header(buf);
+    if (!h.ok) return false;
+    // "SummaryInformation" appears in every MSI/Office doc, so it alone is not
+    // enough; MSI specifically also carries the mangled table streams. Match the
+    // SummaryInformation marker AND the absence of the Office document streams.
+    const bool summary = OleWalker::has_stream_prefix(buf, h, "SummaryInformation") ||
+                         OleWalker::has_stream_prefix(buf, h, "?SummaryInformation");
+    const bool office  = OleWalker::has_stream(buf, h, "WordDocument") ||
+                         OleWalker::has_stream(buf, h, "Workbook")     ||
+                         OleWalker::has_stream(buf, h, "Book")         ||
+                         OleWalker::has_stream(buf, h, "PowerPoint Document");
+    return summary && !office;
 }
 
 } // namespace
@@ -42,11 +66,18 @@ public:
     DetectResult detect(ByteView buf, std::uint64_t /*off*/) noexcept override {
         DetectResult r; r.type_id = "msi";
         if (!starts_with_olecf(buf)) return r;
-        r.hit = true; r.confidence = 0.92; r.consumed = 8;
-        // Only a fraction of OLECF files are actually .msi (Office .doc/.xls
-        // also use OLECF). Without a deeper walk we can't disambiguate at
-        // header time; the .msi extension is fine as a default.
-        r.detected_subtype = "msi:olecf";
+        r.hit = true; r.consumed = 8;
+        // OLECF is shared by msi and the legacy Office formats (doc/xls/ppt) and
+        // others. Only claim high confidence when the directory actually looks
+        // like an MSI database; otherwise stay low so the specific OLE sibling
+        // (doc/xls/ppt/msg/...) wins the highest-confidence selection.
+        if (looks_like_msi(buf)) {
+            r.confidence = 0.88;
+            r.detected_subtype = "msi:database";
+        } else {
+            r.confidence = 0.50;
+            r.detected_subtype = "msi:olecf";
+        }
         return r;
     }
 };

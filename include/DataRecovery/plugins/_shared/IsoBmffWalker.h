@@ -33,9 +33,24 @@ public:
     // Magic-only: 'ftyp' fourcc at offset 4 (the major-brand atom).
     static bool has_ftyp_at_offset_4(ByteView buf) noexcept;
 
+    // The major brand 4CC at +8 (only valid when 'ftyp' is at +4). Returns an
+    // empty view if the buffer is too short or 'ftyp' is not present.
+    static std::string_view major_brand(ByteView buf) noexcept;
+
+    // True if `brand` (4 chars) matches the major brand at +8 OR appears in the
+    // compatible-brands list (from +16 to the end of the ftyp box). Bounds-safe.
+    static bool has_brand(ByteView buf, std::string_view brand) noexcept;
+
+    // Walk top-level boxes from the start of `buf` and return the first box
+    // whose fourcc equals `fourcc`. ok=false if not found within the buffer.
+    static AtomHeader find_top_level(ByteView buf, std::string_view fourcc) noexcept;
+
+    // JPEG-2000 family signature box at +0: size=12, type 'jP  ', body 0D 0A 87 0A.
+    static bool is_jp2_signature(ByteView buf) noexcept;
+
     // Returns true for a small whitelist of known top-level atom types
     // (ftyp, moov, mdat, free, skip, wide, udta, meta, mvex, moof, mfra,
-    //  sidx, ssix, styp, pdin, uuid).
+    //  sidx, ssix, styp, pdin, uuid, and the JPEG-2000 boxes jP, jp2h, jp2c).
     static bool is_known_top_level(std::string_view fourcc) noexcept;
 
     // Are all 4 bytes printable ASCII (a-z, A-Z, 0-9, '_', '-', '.', ' ')?

@@ -278,6 +278,9 @@ set(DATARECOVERY_PLUGIN_NAMES
     html css  js   json py
     # Archives & system
     zip  rar  exe  iso  msi
+    # --- Extended catalog (growing coverage toward ~150 types) ---
+    # F1: ISO-BMFF family
+    heic heif avif m4a m4b m4v f4v threegp threeg2 cr3 jp2 jpx
 )
 
 list(LENGTH DATARECOVERY_PLUGIN_NAMES _DataRecovery_plugin_count)

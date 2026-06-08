@@ -9,35 +9,41 @@
 //  at all. So we ALWAYS scan raw bytes and infer the cluster size from
 //  where genuine file headers actually sit on the device.
 //
-//  Algorithm
-//  ---------
-//   1) Sample N evenly-spaced regions of the device (default 8 x 1 MiB).
-//   2) Walk each sample at the sector-size stride. At every offset:
-//        a) Cheap test: does any plugin's header signature match here?
-//        b) STRICT confirmation:
-//             - the matching plugin must have at least one >= 4-byte
-//               header anchor (filters JSON "{"/"[" 1-byte signatures,
-//               EXE "MZ" 2-byte, ID3 3-byte etc. that match random data
-//               far too often to be reliable cluster markers);
-//             - the plugin's actual carver must return hit=true with
-//               confidence >= 0.85.
-//   3) For every confirmed hit at absolute offset X, increment
-//      scores[c] for every candidate cluster size c that divides X.
-//   4) Pick the LARGEST candidate whose score is >= 0.95 * max(score).
-//      Reasoning: on a volume whose true cluster size is C, every
-//      genuine file header sits at a multiple of C. Such offsets are
-//      simultaneously multiples of every divisor of C, so scores tie at
-//      max for every divisor of C. Picking the largest divisor in the
-//      tie-zone yields C itself. Spurious matches (which the strict
-//      filter already nearly eliminates) tend to land off-cluster, so
-//      C still wins.
+//  Algorithm (optimized)
+//  ---------------------
+//   1) Build a set of scan regions: a contiguous run at the START of the
+//      device (filesystems pack file headers most densely near the front of
+//      data areas) PLUS evenly-spaced windows across the rest. Windows are
+//      large (default 4 MiB) and read sector-aligned.
+//   2) For every plugin header signature, run SignatureScanner::find_all
+//      over each window. This finds the magic at ANY byte offset, not just
+//      at sector-stride boundaries, so headers that are not aligned to the
+//      assumed sector size are still found.
+//   3) Each raw signature hit is STRICTLY confirmed:
+//        - the matching plugin must have a >= 4-byte header anchor (filters
+//          1-3 byte magics that match random data too often), and
+//        - the plugin's carver must return hit=true with confidence >= 0.85
+//          at that exact offset.
+//      The absolute device offset of every confirmed hit is recorded.
+//   4) If too few confirmed hits accumulate, the scan ESCALATES: it keeps
+//      reading additional regions (still inside the byte budget) instead of
+//      immediately falling back to a blind default.
+//   5) Cluster size is inferred from the alignment distribution of the
+//      confirmed offsets: for each candidate C (>= sector size), score[C] =
+//      count of offsets that are multiples of C. The chosen size is the
+//      LARGEST candidate that (a) clears an adaptive fraction of the max
+//      score AND (b) has at least a minimum absolute number of aligned hits.
+//      The min-support guard prevents a single stray offset at a 64 KiB
+//      boundary from winning.
 // =============================================================================
 #include "DataRecovery/io/BlockSizeDetector.h"
+#include "DataRecovery/plugin/SignatureScanner.h"
 #include "DataRecovery/utils/Logger.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <sstream>
 #include <vector>
 
 namespace DataRecovery {
@@ -70,6 +76,21 @@ bool has_strong_anchor(const IFilePlugin& p) noexcept {
     return false;
 }
 
+// Confirm a candidate header at `view` (which starts exactly at the magic).
+// `abs_off` is the absolute device offset of view[0].
+bool confirm_header(const PluginManager& pm, ByteView view, std::uint64_t abs_off) {
+    const auto matches = pm.plugins_for_signature(view);
+    if (matches.empty()) return false;
+    for (auto* plugin : matches) {
+        if (!plugin || !has_strong_anchor(*plugin)) continue;
+        auto cr = plugin->make_carver();
+        if (!cr) continue;
+        const auto dr = cr->detect(view, abs_off);
+        if (dr.hit && dr.confidence >= 0.85) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 BlockSizeDetector::Result
@@ -92,120 +113,162 @@ BlockSizeDetector::detect(DiskReader&          disk,
         return r;
     }
 
-    // ---------- sample geometry ----------
-    std::size_t   sample_count    = std::max<std::size_t>(opt.sample_count, 1);
-    std::uint64_t bytes_per_sample = std::max<std::uint64_t>(opt.bytes_per_sample, sec);
-    bytes_per_sample = round_up(bytes_per_sample, sec);
-    while (sample_count * bytes_per_sample > opt.max_total_bytes && bytes_per_sample > sec) {
-        bytes_per_sample = round_up(bytes_per_sample / 2, sec);
-        if (bytes_per_sample == 0) bytes_per_sample = sec;
+    // The widest signature we may need to confirm. Read windows overlap by
+    // this much so a header straddling a window boundary is never lost.
+    std::size_t max_sig_len = 16;
+    for (auto* plugin : pm.all_plugins()) {
+        if (!plugin) continue;
+        for (const auto& sig : plugin->signatures().headers) {
+            const std::size_t ofs = (sig.offset_from_start > 0)
+                ? static_cast<std::size_t>(sig.offset_from_start) : 0;
+            max_sig_len = std::max(max_sig_len, sig.pattern.size() + ofs);
+        }
     }
-    if (bytes_per_sample > g.total_size_bytes) {
-        bytes_per_sample = round_down(g.total_size_bytes, sec);
-        sample_count     = 1;
+    const std::size_t overlap = round_up(max_sig_len + 64, sec);
+
+    // ---------- window geometry ----------
+    std::uint64_t window_bytes = std::max<std::uint64_t>(opt.bytes_per_sample, sec);
+    window_bytes = round_up(window_bytes, sec);
+    if (window_bytes > g.total_size_bytes) {
+        window_bytes = round_down(g.total_size_bytes, sec);
+    }
+    if (window_bytes < sec) window_bytes = sec;
+
+    const std::uint64_t budget =
+        std::max<std::uint64_t>(opt.max_total_bytes, window_bytes);
+    const std::size_t max_windows =
+        static_cast<std::size_t>(std::max<std::uint64_t>(1, budget / window_bytes));
+
+    // Build window offsets: front-load several contiguous windows at the
+    // start of the device (headers are densest there), then spread the
+    // remainder evenly across the device.
+    std::vector<std::uint64_t> window_offsets;
+    window_offsets.reserve(max_windows);
+
+    const std::size_t front_windows =
+        std::min<std::size_t>(max_windows, std::max<std::size_t>(4, max_windows / 2));
+    for (std::size_t i = 0; i < front_windows; ++i) {
+        const std::uint64_t off = round_down(i * window_bytes, sec);
+        if (off + sec > g.total_size_bytes) break;
+        window_offsets.push_back(off);
+    }
+
+    const std::size_t spread_windows =
+        (max_windows > window_offsets.size()) ? (max_windows - window_offsets.size()) : 0;
+    if (spread_windows > 0 && g.total_size_bytes > window_bytes) {
+        const std::uint64_t span = g.total_size_bytes - window_bytes;
+        const std::uint64_t start = window_offsets.empty()
+            ? 0 : (window_offsets.back() + window_bytes);
+        for (std::size_t i = 0; i < spread_windows; ++i) {
+            const std::uint64_t denom = (spread_windows == 1) ? 1 : (spread_windows - 1);
+            std::uint64_t off = start +
+                ((span > start) ? ((span - start) * i) / denom : 0);
+            off = round_down(off, sec);
+            if (off + sec > g.total_size_bytes) off = round_down(span, sec);
+            window_offsets.push_back(off);
+        }
     }
 
     DATARECOVERY_LOG_INFO("BlockSizeDetector: device=" << g.total_size_bytes
         << " sector=" << sec
-        << " samples=" << sample_count
-        << " bytes/sample=" << bytes_per_sample);
+        << " window_bytes=" << window_bytes
+        << " max_windows=" << max_windows
+        << " front=" << front_windows);
 
-    AlignedBuf buf(static_cast<std::size_t>(bytes_per_sample), sec);
+    AlignedBuf buf(static_cast<std::size_t>(window_bytes), sec);
     if (!buf.p) {
         r.block_size           = std::max<std::uint32_t>(sec, 4096u);
         r.fell_back_to_default = true;
         return r;
     }
 
-    // ---------- evenly-spaced sample offsets ----------
-    std::vector<std::uint64_t> sample_offsets;
-    sample_offsets.reserve(sample_count);
-    if (sample_count == 1) {
-        sample_offsets.push_back(0);
-    } else {
-        const std::uint64_t span = g.total_size_bytes - bytes_per_sample;
-        for (std::size_t i = 0; i < sample_count; ++i) {
-            const std::uint64_t off = round_down(
-                (span * i) / (sample_count - 1), sec);
-            sample_offsets.push_back(off);
-        }
-    }
-
-    // ---------- scoring ----------
-    std::array<std::uint64_t, kCandidates.size()> scores{};
-    std::uint64_t total_hits = 0;
+    // ---------- collect confirmed header offsets ----------
+    std::vector<std::uint64_t> hit_offsets;
     std::uint64_t bytes_done = 0;
 
-    // Diagnostic: keep a few representative confirmed-hit offsets for the
-    // log so users can audit the decision later.
-    std::vector<std::uint64_t> sample_hit_offsets;
-    sample_hit_offsets.reserve(64);
+    // Gather the strong-anchor header signatures once.
+    std::vector<Signature> anchored_sigs;
+    for (auto* plugin : pm.all_plugins()) {
+        if (!plugin) continue;
+        for (const auto& sig : plugin->signatures().headers) {
+            if (sig.pattern.size() >= 4) anchored_sigs.push_back(sig);
+        }
+    }
+    if (anchored_sigs.empty()) {
+        r.block_size           = std::max<std::uint32_t>(sec, 4096u);
+        r.fell_back_to_default = true;
+        DATARECOVERY_LOG_INFO("BlockSizeDetector: no strong-anchor signatures "
+            "registered; defaulting to " << r.block_size);
+        return r;
+    }
 
-    for (std::uint64_t base_off : sample_offsets) {
-        // Early termination: stop once we have plenty of evidence.
-        if (total_hits >= opt.target_hit_count) break;
+    for (std::uint64_t base_off : window_offsets) {
+        // Escalation: keep scanning until we have plenty of evidence, but
+        // stop early once the target is comfortably met.
+        if (hit_offsets.size() >= opt.target_hit_count) break;
 
         std::size_t got = 0;
         const Status st = disk.read_at(base_off,
             ByteSpan(static_cast<byte*>(buf.p),
-                     static_cast<std::size_t>(bytes_per_sample)), got);
+                     static_cast<std::size_t>(window_bytes)), got);
         if (st != Status::Ok && st != Status::IoEndOfDevice) continue;
         if (got == 0) continue;
         bytes_done += got;
 
         const auto* base = static_cast<const byte*>(buf.p);
-        const std::size_t read_bytes = got;
+        const ByteView window(base, got);
 
-        for (std::uint64_t local = 0; local + 64 <= read_bytes; local += sec) {
-            ByteView view(base + local,
-                          static_cast<std::size_t>(read_bytes - local));
-            const auto matches = pm.plugins_for_signature(view);
-            if (matches.empty()) continue;
-
-            // STRICT confirmation: at least one matching plugin must have a
-            // >= 4-byte header anchor AND its carver must say hit && conf >= 0.85.
-            bool confirmed = false;
-            for (auto* plugin : matches) {
-                if (!has_strong_anchor(*plugin)) continue;
-                auto cr = plugin->make_carver();
-                if (!cr) continue;
-                const auto dr = cr->detect(view, base_off + local);
-                if (dr.hit && dr.confidence >= 0.85) {
-                    confirmed = true;
-                    break;
+        // For each signature, find ALL occurrences anywhere in the window.
+        for (const auto& sig : anchored_sigs) {
+            if (sig.pattern.empty()) continue;
+            ByteView needle(sig.pattern.data(), sig.pattern.size());
+            const auto positions =
+                SignatureScanner::find_all(window, needle, /*max_results=*/4096);
+            const std::size_t sig_ofs = (sig.offset_from_start > 0)
+                ? static_cast<std::size_t>(sig.offset_from_start) : 0;
+            for (std::size_t pos : positions) {
+                // The signature's magic may sit at a fixed offset inside the
+                // file header; back up to the true file start.
+                if (pos < sig_ofs) continue;
+                const std::size_t hdr_start = pos - sig_ofs;
+                ByteView hv(base + hdr_start, got - hdr_start);
+                const std::uint64_t abs_off = base_off + hdr_start;
+                if (confirm_header(pm, hv, abs_off)) {
+                    hit_offsets.push_back(abs_off);
                 }
-            }
-            if (!confirmed) continue;
-
-            ++total_hits;
-            const std::uint64_t abs_off = base_off + local;
-            if (sample_hit_offsets.size() < 64) {
-                sample_hit_offsets.push_back(abs_off);
-            }
-
-            for (std::size_t i = 0; i < kCandidates.size(); ++i) {
-                const std::uint32_t cand = kCandidates[i];
-                if (cand < sec) continue;
-                if ((abs_off % cand) == 0) ++scores[i];
             }
         }
     }
 
     r.bytes_sampled = bytes_done;
-    r.header_hits   = total_hits;
+    r.header_hits   = hit_offsets.size();
 
-    if (total_hits == 0) {
+    if (hit_offsets.empty()) {
         r.block_size           = std::max<std::uint32_t>(sec, 4096u);
         r.fell_back_to_default = true;
-        DATARECOVERY_LOG_INFO("BlockSizeDetector: no strong-anchor hits; "
+        DATARECOVERY_LOG_INFO("BlockSizeDetector: no confirmed header hits; "
             "defaulting to " << r.block_size);
         return r;
     }
 
-    // ---------- adaptive threshold ----------
-    // With few hits, a single false-positive (e.g. JPG SOI inside an EXIF
-    // thumbnail or a PDF embedded as an attachment) shifts ratios a lot.
-    // Be lenient when the sample is small; tighten as evidence grows.
+    // De-duplicate offsets (the same header can match more than one
+    // signature/plugin) so one physical header counts once.
+    std::sort(hit_offsets.begin(), hit_offsets.end());
+    hit_offsets.erase(std::unique(hit_offsets.begin(), hit_offsets.end()),
+                      hit_offsets.end());
+    const std::uint64_t total_hits = hit_offsets.size();
+
+    // ---------- score candidates by alignment ----------
+    std::array<std::uint64_t, kCandidates.size()> scores{};
+    for (std::uint64_t abs_off : hit_offsets) {
+        for (std::size_t i = 0; i < kCandidates.size(); ++i) {
+            const std::uint32_t cand = kCandidates[i];
+            if (cand < sec) continue;
+            if ((abs_off % cand) == 0) ++scores[i];
+        }
+    }
+
+    // Adaptive threshold: lenient with little evidence, strict as it grows.
     auto adaptive_threshold = [](std::uint64_t hits) -> double {
         if (hits >= 50) return 0.95;
         if (hits >= 20) return 0.90;
@@ -219,21 +282,39 @@ BlockSizeDetector::detect(DiskReader&          disk,
     const double thr_factor = adaptive_threshold(total_hits);
     const double threshold  = static_cast<double>(max_score) * thr_factor;
 
+    // Minimum absolute support: a candidate must explain a real share of
+    // hits, not just one stray offset that happens to be 64 KiB-aligned.
+    const std::uint64_t min_support =
+        std::max<std::uint64_t>(2, (total_hits + 9) / 10);   // >= 10% of hits
+
     std::uint32_t best_size  = std::max<std::uint32_t>(sec, 4096u);
     std::uint64_t best_score = 0;
+    bool          chose      = false;
     for (std::size_t i = 0; i < kCandidates.size(); ++i) {
         const std::uint32_t cand = kCandidates[i];
         if (cand < sec) continue;
+        if (scores[i] < min_support) continue;
         if (static_cast<double>(scores[i]) >= threshold) {
-            best_size  = cand;          // ascending order in kCandidates,
-            best_score = scores[i];     // so the last hit wins (largest)
+            best_size  = cand;          // ascending order -> largest qualifying wins
+            best_score = scores[i];
+            chose      = true;
         }
     }
+    if (!chose) {
+        // Nothing cleared min-support+threshold together: fall back to the
+        // single highest-scoring candidate, still floored at the sector size.
+        std::uint64_t top = 0;
+        for (std::size_t i = 0; i < kCandidates.size(); ++i) {
+            if (kCandidates[i] < sec) continue;
+            if (scores[i] > top) { top = scores[i]; best_size = kCandidates[i]; best_score = scores[i]; }
+        }
+        r.fell_back_to_default = (top == 0);
+        if (best_size < sec) best_size = std::max<std::uint32_t>(sec, 4096u);
+    }
 
-    r.block_size = best_size;
-    r.confidence = static_cast<double>(best_score) / static_cast<double>(total_hits);
+    r.block_size  = best_size;
+    r.confidence  = static_cast<double>(best_score) / static_cast<double>(total_hits);
 
-    // Log the score breakdown - lets users (and us) audit borderline cases.
     std::ostringstream score_breakdown;
     for (std::size_t i = 0; i < kCandidates.size(); ++i) {
         if (kCandidates[i] < sec) continue;
@@ -243,18 +324,9 @@ BlockSizeDetector::detect(DiskReader&          disk,
         << r.block_size
         << " hits=" << total_hits
         << " threshold=" << thr_factor
+        << " min_support=" << min_support
         << " conf=" << r.confidence
         << " scores:" << score_breakdown.str());
-
-    if (!sample_hit_offsets.empty()) {
-        std::ostringstream offsets_str;
-        for (std::size_t i = 0; i < sample_hit_offsets.size(); ++i) {
-            if (i > 0) offsets_str << ",";
-            offsets_str << "0x" << std::hex << sample_hit_offsets[i];
-        }
-        DATARECOVERY_LOG_DEBUG("BlockSizeDetector: sample confirmed-hit offsets ["
-            << offsets_str.str() << "]");
-    }
 
     return r;
 }

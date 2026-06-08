@@ -97,8 +97,8 @@ PngDimensions parse_ihdr_from_header(ByteView buf) noexcept {
     if (buf.size() < 33) return d;
     const auto* p = reinterpret_cast<const unsigned char*>(buf.data());
     // Magic at +0..+7
-    static const unsigned char kMagic[8] = {0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
-    if (std::memcmp(p, kMagic, 8) != 0) return d;
+    static const unsigned char kSig[8] = {0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
+    if (std::memcmp(p, kSig, 8) != 0) return d;
     // IHDR chunk at +8: 4 bytes length (=13), 4 bytes "IHDR", 13 bytes data, 4 bytes CRC.
     if (p[12] != 'I' || p[13] != 'H' || p[14] != 'D' || p[15] != 'R') return d;
     auto be32 = [](const unsigned char* q) {

@@ -64,6 +64,25 @@ bool is_printable_4cc(const byte* p) noexcept {
     return true;
 }
 
+// Brands that belong to a more-specific ISO-BMFF sibling plugin (heic, heif,
+// avif, m4a, m4b, m4v, f4v, 3gp, 3g2, cr3, mov). When the ftyp major brand is
+// one of these, the generic mp4 carver lowers its confidence so the specific
+// plugin wins (CarverStage1 keeps the highest-confidence hit).
+bool is_sibling_brand(const byte* p) noexcept {
+    static constexpr const char* kSibling[] = {
+        "heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1", "heif",
+        "avif", "avis",
+        "M4A ", "M4B ", "M4V ", "f4v ", "F4V ",
+        "3gp4", "3gp5", "3gp6", "3gg6", "3ge6", "3gs6", "3gr6",
+        "3g2a", "3g2b", "3g2c",
+        "crx ", "qt  ",
+    };
+    for (const char* k : kSibling) {
+        if (std::memcmp(p, k, 4) == 0) return true;
+    }
+    return false;
+}
+
 bool is_known_top_level_atom(std::string_view fc) noexcept {
     static constexpr const char* kKnown[] = {
         "ftyp", "moov", "mdat", "free", "skip", "wide", "udta", "meta",
@@ -167,7 +186,9 @@ public:
             std::string sub = "mp4:";
             sub.append(reinterpret_cast<const char*>(buf.data() + 8), 4);
             r.detected_subtype = std::move(sub);
-            r.confidence = 0.92;
+            // Cede to a more-specific sibling (heic/avif/m4a/3gp/cr3/...) when
+            // its brand is present; otherwise this is a generic .mp4.
+            r.confidence = is_sibling_brand(buf.data() + 8) ? 0.55 : 0.90;
         } else {
             r.confidence = 0.7;
         }
